@@ -13,7 +13,10 @@ qualify).
     so no 1-minute signal earns its round-trip cost on its own; the core
     simply rides the drift instead of churning on noise. A one-time check
     after entry tops a core leg up if its first buy only partly filled,
-    so the race never runs underweight by accident.
+    so the race never runs underweight by accident. If an asset has no bar
+    on the first batch, its core leg is bought once when its first bar
+    appears, at the weight recorded on bar 0, so a missing first bar
+    never silently drops that leg.
   - Swing grid: the remaining cash plus the proceeds of grid sells trade
     $100 slices on a per-asset grid. NVDAX and TSLAX move (about 9 and 5
     bps of 1-minute noise) and get a 100 bps step; QQQX and SPYX are
@@ -81,6 +84,9 @@ entered = False
 # check tops that leg up once toward its target.
 core_target = {s: 0 for s in SYMBOLS}
 core_checked = False
+# Assets whose first bar was missing on bar 0: their core leg is still
+# owed, and is bought once when their first bar appears (see on_batch).
+core_pending = {s: False for s in SYMBOLS}
 
 
 def slice_qty(state, symbol, close):
@@ -117,6 +123,11 @@ def on_batch(state, batch):
         for s in SYMBOLS:
             bar = bars.get(s)
             if bar is None:
+                # No bar yet for this asset: record its core weight now
+                # (cash is still untouched on bar 0) and buy the leg once
+                # when its first bar appears, instead of dropping it.
+                core_pending[s] = True
+                core_target[s] = state.cash * CORE_PCT.get(s, 0) // 100
                 continue
             level[s] = int(bar["c"])
             w = CORE_PCT.get(s, 0)
@@ -164,6 +175,23 @@ def on_batch(state, batch):
         close = int(bar["c"])
         if level[s] is None:
             level[s] = close
+            if core_pending[s]:
+                # First bar for this asset: its core leg was skipped on
+                # bar 0 because the bar was missing. Buy it once now at
+                # its recorded weight if the core position is still empty.
+                core_pending[s] = False
+                target = core_target[s]
+                if target > 0 and state.cash >= 1_000_000:
+                    held = state.positions.get(s)
+                    qty = held.qty if held is not None else 0
+                    if qty == 0:
+                        room = state.weight_room(s)
+                        amount = min(target, state.cash - spend, room)
+                        if amount >= 1_000_000:
+                            spend += amount
+                            orders.append({"side": "buy", "symbol": s,
+                                           "notional_quote_units": amount,
+                                           "max_slippage_bps": MAX_SLIPPAGE_BPS})
             continue
         g = grid_step(s)
         held = state.positions.get(s)
